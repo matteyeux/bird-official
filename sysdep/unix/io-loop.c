@@ -4,6 +4,8 @@
  *	Can be freely distributed and used under the terms of the GNU GPL.
  */
 
+#define _GNU_SOURCE
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -28,7 +30,6 @@
 #include "lib/io-loop.h"
 #include "sysdep/unix/io-loop.h"
 #include "conf/conf.h"
-#include "nest/cli.h"
 
 #define THREAD_STACK_SIZE	65536	/* To be lowered in near future */
 
@@ -54,8 +55,6 @@ static void ns_init(void)
     bug("clock_gettime: %m");
 }
 
-#define NSEC_IN_SEC	((u64) (1000 * 1000 * 1000))
-
 u64 ns_now(void)
 {
   struct timespec ts;
@@ -64,9 +63,6 @@ u64 ns_now(void)
 
   return (u64) (ts.tv_sec - ns_begin.tv_sec) * NSEC_IN_SEC + ts.tv_nsec - ns_begin.tv_nsec;
 }
-
-#define NSEC_TO_SEC(x)	((x) / NSEC_IN_SEC)
-#define CURRENT_SEC	NSEC_TO_SEC(ns_now())
 
 static _Thread_local struct spent_time *account_target_spent_time;
 static _Thread_local u64 *account_target_total;
@@ -201,15 +197,22 @@ birdloop_in_this_thread(struct birdloop *loop)
 void
 pipe_new(struct pipe *p)
 {
+  int flags = O_NONBLOCK | O_CLOEXEC;
+#if HAVE_PIPE2
+  int rv = pipe2(p->fd, flags);
+  if (rv < 0)
+    die("pipe2: %m");
+#else
   int rv = pipe(p->fd);
   if (rv < 0)
     die("pipe: %m");
 
-  if (fcntl(p->fd[0], F_SETFL, O_NONBLOCK) < 0)
+  if (fcntl(p->fd[0], F_SETFL, flags) < 0)
     die("fcntl(O_NONBLOCK): %m");
 
-  if (fcntl(p->fd[1], F_SETFL, O_NONBLOCK) < 0)
+  if (fcntl(p->fd[1], F_SETFL, flags) < 0)
     die("fcntl(O_NONBLOCK): %m");
+#endif
 }
 
 void
@@ -301,6 +304,22 @@ static inline void
 wakeup_free(struct bird_thread *loop)
 {
   pipe_free(&loop->wakeup);
+}
+
+static inline void
+wakeup_forked(struct bird_thread *thr)
+{
+  struct pipe new;
+  pipe_new(&new);
+
+  /* This is kinda sketchy but there is probably
+   * no actual architecture where copying an int
+   * would create an invalid inbetween value */
+  struct pipe old = thr->wakeup;
+  thr->wakeup = new;
+  synchronize_rcu();
+
+  pipe_free(&old);
 }
 
 static inline bool
@@ -418,7 +437,7 @@ birdloop_add_socket(struct birdloop *loop, sock *s)
   socket_changed(s);
 }
 
-extern sock *stored_sock; /* mainloop hack */
+sock *stored_sock; /* mainloop hack */
 
 void
 birdloop_remove_socket(struct birdloop *loop, sock *s)
@@ -466,16 +485,21 @@ void
 sk_pause_rx(struct birdloop *loop, sock *s)
 {
   ASSERT_DIE(birdloop_inside(loop));
+  ASSERT_DIE(!s->rx_paused);
+  ASSERT_DIE(s->rx_hook);
+  s->rx_paused = s->rx_hook;
   s->rx_hook = NULL;
   socket_changed(s);
 }
 
 void
-sk_resume_rx(struct birdloop *loop, sock *s, int (*hook)(sock *, uint))
+sk_resume_rx(struct birdloop *loop, sock *s)
 {
   ASSERT_DIE(birdloop_inside(loop));
-  ASSERT_DIE(hook);
-  s->rx_hook = hook;
+  ASSERT_DIE(s->rx_paused);
+  ASSERT_DIE(!s->rx_hook);
+  s->rx_hook = s->rx_paused;
+  s->rx_paused = NULL;
   socket_changed(s);
 }
 
@@ -571,19 +595,10 @@ sockets_fire(struct birdloop *loop, bool read, bool write)
 static void bird_thread_start_event(void *_data);
 static void bird_thread_busy_set(struct bird_thread *thr, int val);
 
-struct birdloop_pickup_group {
-  DOMAIN(attrs) domain;
-  list loops;
-  list threads;
-  uint thread_count;
-  uint thread_busy_count;
-  uint loop_count;
-  uint loop_unassigned_count;
-  btime max_latency;
-  event start_threads;
-} pickup_groups[2] = {
+struct birdloop_pickup_group pickup_groups[2] = {
   {
     /* all zeroes */
+    .start_threads.hook = bird_thread_start_event,
   },
   {
     /* FIXME: make this dynamic, now it copies the loop_max_latency value from proto/bfd/config.Y */
@@ -593,7 +608,7 @@ struct birdloop_pickup_group {
   },
 };
 
-static _Thread_local struct bird_thread *this_thread;
+_Thread_local struct bird_thread *this_thread;
 
 static void
 birdloop_set_thread(struct birdloop *loop, struct bird_thread *thr, struct birdloop_pickup_group *group)
@@ -835,7 +850,7 @@ bird_thread_main(void *arg)
     int timeout;
 
     /* Schedule all loops with timed out timers */
-    timers_fire(&thr->meta->time, 0);
+    timers_fire(&thr->meta->time);
 
     /* Pickup new loops */
     birdloop_take(thr->group);
@@ -1025,7 +1040,8 @@ static void
 bird_thread_start_event(void *_data)
 {
   struct birdloop_pickup_group *group = _data;
-  bird_thread_start(group);
+  if (group)
+    bird_thread_start(group);
 }
 
 static struct birdloop *thread_dropper;
@@ -1122,22 +1138,19 @@ bird_thread_shutdown(void * _ UNUSED)
 }
 
 void
-bird_thread_commit(struct config *new, struct config *old UNUSED)
+bird_thread_commit(struct thread_config *new)
 {
   ASSERT_DIE(birdloop_inside(&main_birdloop));
 
-  if (new->shutdown)
-    return;
-
-  if (!new->thread_count)
-    new->thread_count = 1;
+  if (!new->count)
+    new->count = 1;
 
   while (1)
   {
     struct birdloop_pickup_group *group = &pickup_groups[0];
     LOCK_DOMAIN(attrs, group->domain);
 
-    int dif = group->thread_count - (thread_dropper_goal = new->thread_count);
+    int dif = group->thread_count - (thread_dropper_goal = new->count);
     bool thread_dropper_running = !!thread_dropper;
 
     UNLOCK_DOMAIN(attrs, group->domain);
@@ -1234,170 +1247,6 @@ bird_thread_sync_all(struct bird_thread_syncer *sync,
   UNLOCK_DOMAIN(control, sync->lock);
 }
 
-
-struct bird_thread_show_data {
-  struct bird_thread_syncer sync;
-  cli *cli;
-  linpool *lp;
-  u8 show_loops;
-  uint line_pos;
-  uint line_max;
-  const char **lines;
-};
-
-#define tsd_append(...)		do { \
-  if (!tsd->lines) \
-    tsd->lines = mb_allocz(tsd->sync.pool, sizeof(const char *) * tsd->line_max); \
-  if (tsd->line_pos >= tsd->line_max) \
-    tsd->lines = mb_realloc(tsd->lines, sizeof (const char *) * (tsd->line_max *= 2)); \
-  tsd->lines[tsd->line_pos++] = lp_sprintf(tsd->lp, __VA_ARGS__); \
-} while (0)
-
-static void
-bird_thread_show_cli_cont(struct cli *c UNUSED)
-{
-  /* Explicitly do nothing to prevent CLI from trying to parse another command. */
-}
-
-static bool
-bird_thread_show_cli_cleanup(struct cli *c UNUSED)
-{
-  /* Defer the cleanup until the writeout is finished. */
-  return false;
-}
-
-static void
-bird_thread_show_spent_time(struct bird_thread_show_data *tsd, const char *name, struct spent_time *st)
-{
-  char b[TIME_BY_SEC_SIZE * sizeof("1234567890, ")], *bptr = b, *bend = b + sizeof(b);
-  uint cs = CURRENT_SEC;
-  uint fs = NSEC_TO_SEC(st->last_written_ns);
-
-  for (uint i = 0; i <= cs && i < TIME_BY_SEC_SIZE; i++)
-    bptr += bsnprintf(bptr, bend - bptr, "% 10lu ",
-	(cs - i > fs) ? 0 : st->by_sec_ns[(cs - i) % TIME_BY_SEC_SIZE]);
-  bptr[-1] = 0; /* Drop the trailing space */
-
-  tsd_append("    %s total time: % 9t s; last %d secs [ns]: %s", name, st->total_ns NS, MIN(CURRENT_SEC+1, TIME_BY_SEC_SIZE), b);
-}
-
-static void
-bird_thread_show_loop(struct bird_thread_show_data *tsd, struct birdloop *loop)
-{
-  tsd_append("  Loop %s", domain_name(loop->time.domain));
-  bird_thread_show_spent_time(tsd, "Working ", &loop->working);
-  bird_thread_show_spent_time(tsd, "Locking ", &loop->locking);
-}
-
-static void
-bird_thread_show(struct bird_thread_syncer *sync)
-{
-  SKIP_BACK_DECLARE(struct bird_thread_show_data, tsd, sync, sync);
-
-  if (!tsd->lp)
-    tsd->lp = lp_new(tsd->sync.pool);
-
-  if (tsd->show_loops)
-    tsd_append("Thread %04x %s (busy counter %d)", THIS_THREAD_ID, this_thread->busy_active ? " [busy]" : "", this_thread->busy_counter);
-
-  u64 total_time_ns = 0;
-  struct birdloop *loop;
-  WALK_LIST(loop, this_thread->loops)
-  {
-    if (tsd->show_loops)
-      bird_thread_show_loop(tsd, loop);
-
-    total_time_ns += loop->working.total_ns + loop->locking.total_ns;
-  }
-
-  if (tsd->show_loops)
-  {
-    tsd_append("  Total working time: %t", total_time_ns NS);
-    bird_thread_show_spent_time(tsd, "Overhead", &this_thread->overhead);
-    bird_thread_show_spent_time(tsd, "Idle    ", &this_thread->idle);
-  }
-  else
-    tsd_append("%04x%s     % 9.3t s   % 9.3t s   % 9.3t s",
-	THIS_THREAD_ID, this_thread->busy_active ? " [busy]" : "       ",
-	total_time_ns NS, this_thread->overhead.total_ns NS,
-	(ns_now() - this_thread->meta->last_transition_ns) NS);
-}
-
-static void
-cmd_show_threads_done(struct bird_thread_syncer *sync)
-{
-  SKIP_BACK_DECLARE(struct bird_thread_show_data, tsd, sync, sync);
-  ASSERT_DIE(birdloop_inside(&main_birdloop));
-
-  /* The client lost their patience and dropped the session early. */
-  if (!tsd->cli->sock)
-  {
-    mb_free(tsd);
-    rp_free(tsd->cli->pool);
-    return;
-  }
-
-  tsd->cli->cont = NULL;
-  tsd->cli->cleanup = NULL;
-
-  for (int i=0; i<2; i++)
-  {
-    struct birdloop_pickup_group *group = &pickup_groups[i];
-
-    LOCK_DOMAIN(attrs, group->domain);
-    uint count = 0;
-    u64 total_time_ns = 0;
-    if (!EMPTY_LIST(group->loops))
-    {
-      if (tsd->show_loops)
-	tsd_append("Unassigned loops in group %d:", i);
-
-      struct birdloop *loop;
-      WALK_LIST(loop, group->loops)
-      {
-	if (tsd->show_loops)
-	  bird_thread_show_loop(tsd, loop);
-
-	total_time_ns += loop->working.total_ns + loop->locking.total_ns;
-	count++;
-      }
-
-      if (tsd->show_loops)
-	tsd_append("  Total working time: %t", total_time_ns NS);
-      else
-	tsd_append("Unassigned %d loops in group %d, total time %t", count, i, total_time_ns NS);
-    }
-    else
-      tsd_append("All loops in group %d are assigned.", i);
-
-    UNLOCK_DOMAIN(attrs, group->domain);
-  }
-
-  if (!tsd->show_loops)
-    cli_printf(tsd->cli, -1027, "Thread ID       Working         Overhead        Last Pickup/Drop");
-
-  for (uint i = 0; i < tsd->line_pos - 1; i++)
-    cli_printf(tsd->cli, -1027, "%s", tsd->lines[i]);
-
-  cli_printf(tsd->cli, 1027, "%s", tsd->lines[tsd->line_pos-1]);
-  cli_write_trigger(tsd->cli);
-  mb_free(tsd);
-}
-
-void
-cmd_show_threads(int show_loops)
-{
-  struct bird_thread_show_data *tsd = mb_allocz(&root_pool, sizeof(struct bird_thread_show_data));
-  tsd->cli = this_cli;
-  tsd->show_loops = show_loops;
-  tsd->line_pos = 0;
-  tsd->line_max = 64;
-
-  this_cli->cont = bird_thread_show_cli_cont;
-  this_cli->cleanup = bird_thread_show_cli_cleanup;
-
-  bird_thread_sync_all(&tsd->sync, bird_thread_show, cmd_show_threads_done, "Show Threads");
-}
 
 bool task_still_in_limit(void)
 {
@@ -1549,7 +1398,7 @@ birdloop_run(void *_loop)
     sockets_fire(loop, 0, 1);
 
     /* Run timers */
-    timers_fire(&loop->time, 0);
+    timers_fire(&loop->time);
 
     /* Run events */
     repeat = ev_run_list(&loop->event_list);
@@ -1774,4 +1623,58 @@ ev_send_defer(event *e)
     ev_send_loop(&main_birdloop, e);
   else
     ev_send(&this_birdloop->defer_list, e);
+}
+
+/*
+ * Minimalist mainloop with no sockets
+ */
+
+void
+birdloop_minimalist_main(void)
+{
+  /* In case we got forked (hack for Flock) */
+  wakeup_forked(&main_thread);
+
+  while (1)
+  {
+    /* Unset ping information */
+    atomic_fetch_and_explicit(&main_birdloop.thread_transition, ~LTT_PING, memory_order_acq_rel);
+
+    times_update();
+    ev_run_list(&global_event_list);
+    ev_run_list(&global_work_list);
+    ev_run_list(&main_birdloop.event_list);
+    timers_fire(&main_birdloop.time);
+
+    bool events =
+      !ev_list_empty(&global_event_list) ||
+      !ev_list_empty(&global_work_list) ||
+      !ev_list_empty(&main_birdloop.event_list);
+
+    int poll_tout = (events ? 0 : 3000); /* Time in milliseconds */
+    timer *t;
+    if (t = timers_first(&main_birdloop.time))
+    {
+      times_update();
+      int timeout = (tm_remains(t) TO_MS) + 1;
+      poll_tout = MIN(poll_tout, timeout);
+    }
+
+    struct pollfd pfd = {
+      .fd = main_birdloop.thread->wakeup.fd[0],
+      .events = POLLIN,
+    };
+
+    int rv = poll(&pfd, 1, poll_tout);
+    if ((rv < 0) && (errno != EINTR) && (errno != EAGAIN))
+      bug("poll in main birdloop: %m");
+
+    /* Drain wakeup fd */
+    if (pfd.revents & POLLIN)
+    {
+      THREAD_TRACE(DL_WAKEUP, "Ping received");
+      ASSERT_DIE(rv == 1);
+      wakeup_drain(main_birdloop.thread);
+    }
+  }
 }
